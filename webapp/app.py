@@ -1,8 +1,14 @@
+import ast
+import builtins
+import contextlib
 import io
+import re
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import joblib
+import requests
 import seaborn as sns
 import streamlit as st
 from sklearn.cluster import KMeans
@@ -84,6 +90,7 @@ def init_state():
 	st.session_state.setdefault("df_raw", None)
 	st.session_state.setdefault("df_clean", None)
 	st.session_state.setdefault("history", [])
+	st.session_state.setdefault("chat_messages", [])
 
 
 def csv_bytes(frame):
@@ -92,6 +99,177 @@ def csv_bytes(frame):
 
 def section_title(number, title):
 	st.markdown(f'<div class="section-intro"><h2>{title}</h2><span class="section-number">{number} / DATALAB</span></div>', unsafe_allow_html=True)
+
+
+def dataset_context(frame):
+	if frame is None:
+		return "No hay un dataset cargado en esta sesión. No existe todavía una variable DataFrame utilizable."
+
+	columns = ", ".join(f"{column} ({dtype})" for column, dtype in frame.dtypes.items())
+	numeric = frame.select_dtypes(include="number")
+	if numeric.empty:
+		stats = "No hay columnas numéricas."
+	else:
+		stats = numeric.describe().round(3).to_string()
+	return f"Variable DataFrame: df\nFilas: {len(frame)}\nColumnas: {columns}\nValores nulos: {int(frame.isna().sum().sum())}\nResumen numérico:\n{stats}"
+
+
+def extract_python_code(answer):
+	match = re.search(r"```(?:python|py)?\s*\n?(.*?)```", answer, re.IGNORECASE | re.DOTALL)
+	if match:
+		return match.group(1).strip()
+	if re.search(r"(?:plt\.|sns\.|pandas\.|df\[|df\.)", answer):
+		return answer.strip()
+	return None
+
+
+def validate_generated_code(code):
+	try:
+		tree = ast.parse(code, mode="exec")
+	except SyntaxError as exc:
+		raise ValueError(f"El código generado no es válido: {exc.msg}") from exc
+
+	approved_imports = {"joblib", "matplotlib", "numpy", "pandas", "seaborn", "sklearn"}
+	blocked_names = {"__import__", "compile", "eval", "exec", "open", "input"}
+	for node in ast.walk(tree):
+		if isinstance(node, ast.Import):
+			modules = [alias.name.split(".")[0] for alias in node.names]
+			if any(module not in approved_imports for module in modules):
+				raise ValueError("El código solo puede importar librerías de análisis disponibles.")
+		if isinstance(node, ast.ImportFrom):
+			module = (node.module or "").split(".")[0]
+			if module not in approved_imports:
+				raise ValueError("El código solo puede importar librerías de análisis disponibles.")
+		if isinstance(node, ast.Name) and (node.id in blocked_names or node.id.startswith("__")):
+			raise ValueError("El código generado contiene una operación no permitida.")
+		if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+			raise ValueError("El código generado contiene una operación no permitida.")
+
+
+def execute_generated_code(code, frame):
+	validate_generated_code(code)
+	plt.close("all")
+	approved_imports = {"joblib", "matplotlib", "numpy", "pandas", "seaborn", "sklearn"}
+
+	def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+		if name.split(".")[0] not in approved_imports:
+			raise ImportError(f"Import no permitido: {name}")
+		return builtins.__import__(name, globals, locals, fromlist, level)
+
+	allowed_builtins = {
+		"abs": abs,
+		"enumerate": enumerate,
+		"__import__": safe_import,
+		"len": len,
+		"max": max,
+		"min": min,
+		"range": range,
+		"round": round,
+		"sorted": sorted,
+		"sum": sum,
+		"zip": zip,
+	}
+	execution_globals = {
+		"__builtins__": allowed_builtins,
+		"df": frame,
+		"pandas": pd,
+		"plt": plt,
+		"sns": sns,
+		"np": np,
+		"joblib": joblib,
+	}
+	output = io.StringIO()
+	tree = ast.parse(code, mode="exec")
+	result = None
+	with contextlib.redirect_stdout(output):
+		if tree.body and isinstance(tree.body[-1], ast.Expr):
+			last_expression = tree.body.pop().value
+			if tree.body:
+				exec(compile(ast.fix_missing_locations(tree), "<codigo-generado>", "exec"), execution_globals)
+			result = eval(compile(ast.Expression(last_expression), "<codigo-generado>", "eval"), execution_globals)
+		else:
+			exec(compile(tree, "<codigo-generado>", "exec"), execution_globals)
+	return {
+		"figures": list(plt.get_fignums()),
+		"result": result,
+		"output": output.getvalue().strip(),
+	}
+
+
+def render_assistant_message(content, frame):
+	code = extract_python_code(content)
+	if not code:
+		st.markdown(content)
+		return
+	st.code(code, language="python")
+	try:
+		execution = execute_generated_code(code, frame)
+		if execution["output"]:
+			st.code(execution["output"])
+		if execution["result"] is not None:
+			result = execution["result"]
+			if isinstance(result, pd.DataFrame):
+				st.dataframe(result, use_container_width=True)
+			elif isinstance(result, pd.Series):
+				st.dataframe(result.to_frame(), use_container_width=True)
+			else:
+				st.write(result)
+		if execution["figures"]:
+			st.markdown("#### Resultado")
+		for figure_number in execution["figures"]:
+			st.pyplot(plt.figure(figure_number), clear_figure=True)
+		if not execution["figures"] and execution["result"] is None and not execution["output"]:
+			st.info("El código se ejecutó, pero no produjo un resultado visible.")
+	except Exception as exc:
+		st.error(f"No se pudo ejecutar el código generado: {exc}")
+
+
+def ask_llama(messages, frame):
+	system_prompt = (
+		"Actúa como un experto en análisis y visualización de datos utilizando Python.\n\n"
+		"Tu objetivo es interpretar la petición del usuario, identificar las variables y "
+		"columnas necesarias y generar código Python que pueda ser ejecutado posteriormente "
+		"por mi aplicación.\n\n"
+		"LIBRERÍAS DISPONIBLES:\n"
+		"Las siguientes librerías ya están importadas en el entorno de ejecución: pandas, "
+		"numpy como np, matplotlib.pyplot como plt, seaborn como sns y joblib. No debes "
+		"importar ninguna. Nunca generes imports de esas librerías ni de plt.\n\n"
+		"DATOS:\n"
+		"El DataFrame principal se llama df y será proporcionado por el sistema. Utiliza únicamente las "
+		"variables y columnas que existan. No inventes nombres de archivos, rutas, DataFrames, "
+		"columnas, valores ni datos.\n\n"
+		"ANÁLISIS DE LA PETICIÓN:\n"
+		"Identifica si se solicita una visualización, una consulta de datos o una operación "
+		"de análisis. Identifica las columnas necesarias y verifica que sean adecuadas. Si "
+		"falta información indispensable, solicita únicamente ese dato. Si existe toda la "
+		"información, genera el código Python. No asumas que toda petición genera una gráfica.\n\n"
+		"REGLAS DEL CÓDIGO:\n"
+		"El código debe ser Python válido, no contener imports, Markdown ni explicaciones. "
+		"No utilices plt.show(); la aplicación mostrará automáticamente las figuras. Utiliza "
+		"plt, sns, pandas, np, joblib y df directamente cuando sea necesario. Crea una figura "
+		"con plt.figure() cuando corresponda y deja la figura disponible. Para consultas y "
+		"operaciones, deja el resultado como última expresión: puede ser un DataFrame, una "
+		"Series, una lista, un número o texto. Para df.info(), no añadas explicaciones.\n\n"
+		"PARA BOXPLOT:\n"
+		"Utiliza las columnas numéricas reales, sns.boxplot, un título, etiquetas apropiadas "
+		"y plt.tight_layout(), sin plt.show().\n\n"
+		"FORMATO DE RESPUESTA:\n"
+		"Si tienes toda la información, devuelve únicamente código Python sin bloque Markdown. "
+		"Si falta información, indica exactamente qué dato necesitas.\n\n"
+		"Contexto disponible:\n"
+		+ dataset_context(frame)
+	)
+	payload = {
+		"model": "llama3.2",
+		"stream": False,
+		"messages": [{"role": "system", "content": system_prompt}, *messages],
+	}
+	response = requests.post("http://localhost:11434/api/chat", json=payload, timeout=120)
+	response.raise_for_status()
+	answer = response.json().get("message", {}).get("content")
+	if not answer:
+		raise RuntimeError("Ollama devolvió una respuesta vacía.")
+	return answer
 
 
 init_state()
@@ -124,6 +302,40 @@ with st.sidebar:
 
 st.markdown('<div class="eyebrow">Estudio de datos / versión 1.0</div>', unsafe_allow_html=True)
 st.markdown('<div class="hero"><div class="hero-copy"><h1>Datos con<br><span style="color:#d77f9a">criterio.</span></h1><p>Un espacio de trabajo claro para entender, preparar y poner a prueba tus datos sin perder de vista lo importante.</p></div><div class="hero-mark">◈</div></div>', unsafe_allow_html=True)
+
+section_title("IA", "Habla con tus datos")
+chat_left, chat_right = st.columns([2.2, 1])
+with chat_left:
+	for message in st.session_state["chat_messages"]:
+		with st.chat_message(message["role"]):
+			if message["role"] == "assistant":
+				render_assistant_message(message["content"], st.session_state["df_clean"])
+			else:
+				st.markdown(message["content"])
+	if prompt := st.chat_input("Pregunta algo sobre tus datos..."):
+		st.session_state["chat_messages"].append({"role": "user", "content": prompt})
+		with st.chat_message("user"):
+			st.markdown(prompt)
+		with st.chat_message("assistant"):
+			try:
+				with st.spinner("Llama 3.2 está pensando..."):
+					answer = ask_llama(st.session_state["chat_messages"], st.session_state["df_clean"])
+				render_assistant_message(answer, st.session_state["df_clean"])
+				st.session_state["chat_messages"].append({"role": "assistant", "content": answer})
+			except requests.exceptions.ConnectionError:
+				st.error("No se pudo conectar con Ollama. Inicia Ollama y descarga el modelo con `ollama pull llama3.2`.")
+			except requests.exceptions.Timeout:
+				st.error("Llama 3.2 tardó demasiado en responder. Comprueba que Ollama esté activo y vuelve a intentarlo.")
+			except requests.exceptions.HTTPError as exc:
+				st.error(f"Ollama rechazó la petición: {exc}. Comprueba que exista el modelo `llama3.2`.")
+			except (ValueError, RuntimeError) as exc:
+				st.error(f"No se pudo leer la respuesta de Llama 3.2: {exc}")
+with chat_right:
+		st.markdown('<div class="panel panel-mint"><h3>Llama 3.2</h3><p class="hint">Asistente local para explorar el dataset, interpretar métricas y proponer próximos análisis.</p></div>', unsafe_allow_html=True)
+		st.caption("Necesita Ollama ejecutándose en este equipo.")
+		if st.button("Limpiar conversación", use_container_width=True):
+			st.session_state["chat_messages"] = []
+			st.rerun()
 
 if st.session_state["df_clean"] is None:
 	section_title("00", "Empieza por una tabla")

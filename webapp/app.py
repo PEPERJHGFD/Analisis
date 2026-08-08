@@ -2,6 +2,7 @@ import ast
 import builtins
 import contextlib
 import io
+import os
 import re
 
 import matplotlib.pyplot as plt
@@ -264,7 +265,8 @@ def ask_llama(messages, frame):
 		"stream": False,
 		"messages": [{"role": "system", "content": system_prompt}, *messages],
 	}
-	response = requests.post("http://localhost:11434/api/chat", json=payload, timeout=120)
+	ollama_url = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+	response = requests.post(f"{ollama_url}/api/chat", json=payload, timeout=120)
 	response.raise_for_status()
 	answer = response.json().get("message", {}).get("content")
 	if not answer:
